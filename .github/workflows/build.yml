@@ -1,0 +1,86 @@
+name: Build Islami APK
+on:
+  workflow_dispatch:
+  push:
+    paths: ['islami-source-ready.zip', 'hayah-source.zip', 'islami-source-reviewed.zip', '.github/workflows/build-android.yml']
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21' }
+      - name: Extract & Prepare
+        run: |
+          ZIP_FILE=$(ls islami-source-ready.zip hayah-source.zip islami-source-reviewed.zip 2>/dev/null | head -n 1)
+          [ -z "$ZIP_FILE" ] && echo "ZIP not found" && exit 1
+          mkdir -p app-source && unzip -q "$ZIP_FILE" -d app-source
+          APP_DIR=$(dirname "$(find app-source -name package.json -not -path '*/node_modules/*' | head -n 1)")
+          echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+      - name: Install, Download Audio & Build Web
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          sed -i '/@capacitor\//d' package.json
+          npm install --no-audit --no-fund --legacy-peer-deps
+          npm install --no-save --legacy-peer-deps @capacitor/core@7.0.0 @capacitor/cli@7.0.0 @capacitor/android@7.0.0 @capacitor/local-notifications@7.0.0
+          for i in 1 2 3; do python3 scripts/download-audio-assets.py && break || sleep 15; done
+          npm run build
+          sed -i 's/<\/body>/<script>window.addEventListener("load",async()=>{try{if("Notification"in window&&Notification.permission==="default")await Notification.requestPermission();navigator.geolocation?.getCurrentPosition(()=>{},()=>{});const s=await navigator.mediaDevices?.getUserMedia({audio:true});s?.getTracks().forEach(t=>t.stop())}catch(e){}});<\/script><\/body>/' dist/index.html
+      - name: Configure Android & Build APK
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          rm -f capacitor.config.*
+          printf '{"appId":"com.islami.app","appName":"إِسْلَامِي","webDir":"dist","plugins":{"LocalNotifications":{"smallIcon":"ic_launcher","iconColor":"#10B981","sound":"adhan_default.mp3"}}}' > capacitor.config.json
+          npx cap add android
+          if [ -f "$GITHUB_WORKSPACE/icon.png" ]; then
+            sudo apt-get update && sudo apt-get install -y imagemagick
+            rm -rf android/app/src/main/res/mipmap-anydpi-v26
+            for s in "hdpi:72" "xhdpi:96" "xxhdpi:144" "xxxhdpi:192"; do
+              d="${s%%:*}"; p="${s##*:}"
+              convert "$GITHUB_WORKSPACE/icon.png" -resize "${p}x${p}!" PNG32:android/app/src/main/res/mipmap-${d}/ic_launcher.png
+              convert "$GITHUB_WORKSPACE/icon.png" -resize "${p}x${p}!" PNG32:android/app/src/main/res/mipmap-${d}/ic_launcher_round.png
+            done
+          fi
+          mkdir -p android/app/src/main/res/raw
+          cp public/audio/adhan/*.mp3 public/audio/salawat/*.mp3 android/app/src/main/res/raw/ 2>/dev/null || true
+          cp "$(ls public/audio/adhan/*.mp3 | head -n 1)" android/app/src/main/res/raw/adhan_default.mp3 2>/dev/null || true
+          cp "$(ls public/audio/salawat/*.mp3 | head -n 1)" android/app/src/main/res/raw/salawat_default.mp3 2>/dev/null || true
+          npx cap sync android
+          sed -i 's/<\/manifest>/<uses-permission android:name="android.permission.RECORD_AUDIO" \/><uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" \/><uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" \/><uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" \/><uses-permission android:name="android.permission.POST_NOTIFICATIONS" \/><uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" \/><uses-permission android:name="android.permission.USE_EXACT_ALARM" \/><uses-permission android:name="android.permission.WAKE_LOCK" \/><uses-permission android:name="android.permission.FOREGROUND_SERVICE" \/><uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" \/><uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" \/><\/manifest>/' android/app/src/main/AndroidManifest.xml
+          cat << 'EOF' > "$(find android/app/src/main/java -name MainActivity.java)"
+          package com.islami.app;
+          import android.*; import android.app.*; import android.content.*; import android.content.pm.*; import android.net.*; import android.os.*; import android.provider.*; import android.view.*;
+          import androidx.core.app.*; import androidx.core.content.*; import androidx.core.view.*;
+          import com.getcapacitor.BridgeActivity;
+          public class MainActivity extends BridgeActivity {
+            @Override public void onCreate(Bundle s) { super.onCreate(s); hideBars(); reqPerms(); }
+            @Override public void onWindowFocusChanged(boolean f) { super.onWindowFocusChanged(f); if (f) hideBars(); }
+            private void hideBars() {
+              WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+              WindowInsetsControllerCompat c = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+              if (c != null) { c.hide(WindowInsetsCompat.Type.statusBars()); c.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE); }
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+            }
+            private void reqPerms() {
+              if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+                ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.POST_NOTIFICATIONS}, 101);
+              if (Build.VERSION.SDK_INT >= 23) {
+                PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName()))
+                  try { startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()))); } catch (Exception ignored) {}
+              }
+              if (Build.VERSION.SDK_INT >= 31) {
+                AlarmManager am = (AlarmManager) getSystemService(ALARM_SERVICE);
+                if (am != null && !am.canScheduleExactAlarms())
+                  try { startActivity(new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:" + getPackageName()))); } catch (Exception ignored) {}
+              }
+            }
+          }
+          EOF
+          cd android && chmod +x gradlew && ./gradlew assembleDebug --no-daemon --max-workers=2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: islami-debug-apk
+          path: ${{ env.APP_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
